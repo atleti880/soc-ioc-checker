@@ -1,711 +1,283 @@
 import base64
-import hmac
 import html
 import ipaddress
 import re
 import socket
-import threading
-import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
-from urllib.parse import urlparse
-
+import requests
 import pandas as pd
 import pycountry
-import requests
 import streamlit as st
 import streamlit.components.v1 as components
+from urllib.parse import urlparse
 
-APP_VERSION = "4.0.1"
-
-st.set_page_config(page_title=f"SOC IOC Checker v{APP_VERSION}", page_icon="🛡️", layout="wide")
-
-# =========================
-# CONSTANTES
-# =========================
-VT_BASE = "https://www.virustotal.com/api/v3"
-ABUSE_URL = "https://api.abuseipdb.com/api/v2/check"
-TIMEOUT = 15
-
-SCHEME_RE = re.compile(r"^[a-z][a-z0-9+.\-]*://", re.I)
-DOMAIN_RE = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$", re.I)
-HASH_RE = re.compile(r"^(?:[A-Fa-f0-9]{32}|[A-Fa-f0-9]{40}|[A-Fa-f0-9]{64})$")
-IP_PORT_RE = re.compile(r"^(\d{1,3}(?:\.\d{1,3}){3}):\d{1,5}$")
-
-CDN_KEYWORDS = (
-    "cloudflare", "akamai", "fastly", "amazon", "cloudfront", "google",
-    "microsoft", "azure", "incapsula", "imperva", "stackpath", "edgecast",
-)
-
-SEVERITY = {"Malicioso": 0, "Sospechoso": 1, "Sin datos": 2, "Bajo riesgo": 3}
-ICONS = {"Malicioso": "🔴", "Sospechoso": "🟠", "Bajo riesgo": "🟢", "Sin datos": "⚪"}
-
+# Intento de importación de WHOIS
+try:
+    import whois
+    WHOIS_AVAILABLE = True
+except ImportError:
+    WHOIS_AVAILABLE = False
 
 # =========================
-# ESTADO COMPARTIDO (caché)
+# CONFIGURACIÓN Y APIS
 # =========================
-@st.cache_resource
-def get_store():
-    return {"lock": threading.Lock(), "cache": {}}
+VT_API = st.secrets["VT_API"]
+ABUSE_API = st.secrets["ABUSE_API"]
 
+VT_HEADERS = {"x-apikey": VT_API}
+ABUSE_HEADERS = {"Key": ABUSE_API, "Accept": "application/json"}
 
-STORE = get_store()
+st.set_page_config(page_title="SOC IOC Checker v3.6", page_icon="🛡️", layout="wide")
 
-
-def cached(key, ttl, fn):
-    """Caché con TTL. Solo se guardan resultados 'ok' o 'notfound' (nunca errores)."""
-    now = time.time()
-    if ttl > 0:
-        with STORE["lock"]:
-            hit = STORE["cache"].get(key)
-            if hit and now - hit[0] < ttl:
-                return hit[1]
-    res = fn()
-    if ttl > 0 and res[0] in ("ok", "notfound"):
-        with STORE["lock"]:
-            if len(STORE["cache"]) > 3000:
-                STORE["cache"].clear()
-            STORE["cache"][key] = (time.time(), res)
-    return res
-
+st.title("🛡️ SOC IOC Checker")
+st.caption("Análisis de IOC VirusTotal & AbuseIP")
 
 # =========================
-# UTILIDADES DE IOC
+# UTILIDADES
 # =========================
-def refang(value: str) -> str:
-    """Convierte hxxp://evil[.]com en http://evil.com."""
-    v = value.strip().strip("<>\"'`,;")
-    v = re.sub(r"\[\s*\.\s*\]|\(\s*\.\s*\)|\{\s*\.\s*\}|\[dot\]|\(dot\)", ".", v, flags=re.I)
-    v = v.replace("[://]", "://")
-    v = re.sub(r"\[:\]|\(:\)", ":", v)
-    v = re.sub(r"^hxxp", "http", v, flags=re.I)
-    return v
-
-
-def defang_text(value: str) -> str:
-    return value.replace(".", "[.]") if value else value
-
-
 def defang_ioc(value: str, ioc_type: str) -> str:
-    """Ofusca IOCs para evitar clics accidentales (solo el esquema, no el path)."""
+    """Ofusca URLs e IPs para evitar clics accidentales en reportes."""
     if ioc_type == "URL":
-        return defang_text(re.sub(r"^http", "hxxp", value, flags=re.I))
-    if ioc_type in ("IP", "Dominio"):
-        return defang_text(value)
+        return value.replace(".", "[.]").replace("http", "hxxp")
+    if ioc_type == "IP":
+        return value.replace(".", "[.]")
     return value
 
+def get_full_country_name(code):
+    try:
+        if not code or code == "N/A": return "N/A"
+        country = pycountry.countries.get(alpha_2=code.upper())
+        return country.name if country else code
+    except: return code
 
 def is_ip(value: str) -> bool:
     try:
         ipaddress.ip_address(value.strip())
         return True
-    except ValueError:
-        return False
-
+    except: return False
 
 def is_hash(value: str) -> bool:
-    return HASH_RE.fullmatch(value.strip()) is not None
-
+    return re.fullmatch(r"([A-Fa-f0-9]{32}|[A-Fa-f0-9]{40}|[A-Fa-f0-9]{64})", value.strip()) is not None
 
 def detect_ioc_type(value: str) -> str:
     value = value.strip()
-    if is_ip(value):
-        return "IP"
-    if is_hash(value):
-        return "Hash"
-    try:
-        ipaddress.ip_network(value, strict=False)  # CIDR u otros formatos de red
-        return "Desconocido"
-    except ValueError:
-        pass
-    if SCHEME_RE.match(value) or "/" in value or "?" in value:
-        return "URL"
-    if DOMAIN_RE.match(value):
-        return "Dominio"
+    if is_ip(value): return "IP"
+    if is_hash(value): return "Hash"
+    if "." in value and not is_ip(value): return "URL"
     return "Desconocido"
 
-
-def prepare_iocs(raw: str):
-    """Devuelve (items válidos, descartados con motivo)."""
-    items, skipped, seen = [], [], set()
-    for line in raw.splitlines():
-        original = line.strip()
-        if not original:
-            continue
-        v = refang(original)
-        m = IP_PORT_RE.match(v)
-        if m and is_ip(m.group(1)):
-            v = m.group(1)
-
-        tipo = detect_ioc_type(v)
-        if tipo == "Desconocido":
-            skipped.append((original, "Formato no reconocido"))
-            continue
-
-        if tipo == "IP":
-            ip = ipaddress.ip_address(v)
-            if not ip.is_global:
-                skipped.append((original, "IP privada/reservada (no se consulta)"))
-                continue
-            v = str(ip)
-        elif tipo in ("Hash", "Dominio"):
-            v = v.lower()
-        elif tipo == "URL":
-            if not SCHEME_RE.match(v):
-                v = "http://" + v
-            if not urlparse(v).hostname:
-                skipped.append((original, "URL sin host válido"))
-                continue
-
-        key = (tipo, v)
-        if key in seen:
-            continue
-        seen.add(key)
-        items.append({"ioc": v, "orig": original, "tipo": tipo})
-    return items, skipped
-
+def get_whois_info(target):
+    if not WHOIS_AVAILABLE: return "WHOIS no disponible.", "N/A"
+    try:
+        if not is_ip(target):
+            target = urlparse(target if "://" in target else "https://"+target).netloc
+        w = whois.whois(target)
+        info = []
+        c_code = w.country if w.country else "N/A"
+        if w.registrar: info.append(f"Registrar: {w.registrar}")
+        if w.org: info.append(f"Organización: {w.org}")
+        return "\n".join(info) if info else "WHOIS: Sin detalles públicos.", c_code
+    except: return "WHOIS: No disponible.", "N/A"
 
 def vt_url_id(url: str) -> str:
     return base64.urlsafe_b64encode(url.encode()).decode().strip("=")
 
-
-def get_full_country_name(code):
-    try:
-        if not code or code == "N/A":
-            return "N/A"
-        country = pycountry.countries.get(alpha_2=str(code).upper())
-        return country.name if country else str(code)
-    except Exception:
-        return str(code) if code else "N/A"
-
-
-def fmt_date(ts):
-    try:
-        return datetime.fromtimestamp(int(ts), tz=timezone.utc).strftime("%Y-%m-%d")
-    except Exception:
-        return "N/A"
-
-
-def age_days(ts):
-    try:
-        return (datetime.now(timezone.utc) - datetime.fromtimestamp(int(ts), tz=timezone.utc)).days
-    except Exception:
-        return None
-
-
-def fmt_size(n):
-    try:
-        n = float(n)
-    except (TypeError, ValueError):
-        return "N/A"
-    for unit in ("B", "KB", "MB", "GB"):
-        if n < 1024:
-            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
-        n /= 1024
-    return f"{n:.1f} TB"
-
-
-def join_categories(cats):
-    if not isinstance(cats, dict) or not cats:
-        return "N/A"
-    return ", ".join(sorted({str(v) for v in cats.values()})) or "N/A"
-
-
-def resolve_host(host: str):
-    if is_ip(host):
-        return host
-    try:
-        infos = socket.getaddrinfo(host, None, socket.AF_INET)
-        return infos[0][4][0] if infos else None
-    except Exception:
-        return None
-
-
-# =========================
-# CONSULTAS A APIS
-# =========================
-VT_API = None
-ABUSE_API = None
-
-
-def get_secret(name):
-    try:
-        return st.secrets.get(name)
-    except Exception:
-        return None
-
-
-def vt_fetch(endpoint: str, vt_id: str):
-    """Devuelve (estado, payload). Estados: ok | notfound | error."""
-    try:
-        r = requests.get(f"{VT_BASE}/{endpoint}/{vt_id}", headers={"x-apikey": VT_API}, timeout=TIMEOUT)
-    except requests.RequestException:
-        return "error", "Error de conexión con VirusTotal"
-    if r.status_code == 200:
-        try:
-            return "ok", r.json().get("data", {}).get("attributes", {})
-        except ValueError:
-            return "error", "Respuesta inválida de VirusTotal"
-    if r.status_code == 404:
-        return "notfound", {}
-    if r.status_code == 429:
-        return "error", "Cuota de VirusTotal agotada (429)"
-    if r.status_code in (401, 403):
-        return "error", f"API key de VirusTotal rechazada ({r.status_code})"
-    return "error", f"Error de VirusTotal ({r.status_code})"
-
-
-def abuse_fetch(ip: str):
-    if not ABUSE_API:
-        return "error", "Sin API key de AbuseIPDB"
-    try:
-        r = requests.get(
-            ABUSE_URL,
-            headers={"Key": ABUSE_API, "Accept": "application/json"},
-            params={"ipAddress": ip, "maxAgeInDays": 90},
-            timeout=TIMEOUT,
-        )
-    except requests.RequestException:
-        return "error", "Error de conexión con AbuseIPDB"
-    if r.status_code == 200:
-        try:
-            return "ok", r.json().get("data", {})
-        except ValueError:
-            return "error", "Respuesta inválida de AbuseIPDB"
-    if r.status_code == 429:
-        return "error", "Cuota de AbuseIPDB agotada (429)"
-    if r.status_code in (401, 403):
-        return "error", f"API key de AbuseIPDB rechazada ({r.status_code})"
-    return "error", f"Error de AbuseIPDB ({r.status_code})"
-
-
-# =========================
-# VEREDICTO
-# =========================
-def get_verdict(vt_ok, vt_m, vt_s, ab_s, th):
-    ab = ab_s if ab_s is not None else 0
-    if vt_m >= th["vt_mal"] or ab >= th["ab_mal"]:
-        return "Malicioso"
-    if vt_m >= th["vt_sus"] or vt_s >= th["vt_susp_flag"] or ab >= th["ab_sus"]:
-        return "Sospechoso"
-    if not vt_ok:
-        return "Sin datos"
+def get_verdict(vt_m=0, ab_s=0):
+    if ab_s >= 80 or vt_m >= 5: return "Malicioso"
+    if ab_s >= 25 or vt_m >= 1: return "Sospechoso"
     return "Bajo riesgo"
 
+def get_status_icon(verdict: str) -> str:
+    icons = {"Malicioso": "🔴", "Sospechoso": "🟠", "Bajo riesgo": "🟢"}
+    return icons.get(verdict, "⚪")
 
 # =========================
-# ANÁLISIS DE UN IOC
+# RESUMEN EJECUTIVO
 # =========================
-def new_result(item):
-    return {
-        "ioc": item["ioc"], "shown": defang_ioc(item["ioc"], item["tipo"]), "tipo": item["tipo"],
-        "verd": "Sin datos", "vt_state": "error", "vt_m": 0, "vt_s": 0, "vt_t": 0,
-        "vt_l": "", "vt_txt": "", "ab_s": None, "ab_l": None, "ab_state": None,
-        "ctx": [], "notes": [], "row": {},
-    }
-
-
-def lookup_abuse(r, ip, cfg):
-    state, data = cached(("ab", ip), cfg["cache_s"], lambda: abuse_fetch(ip))
-    r["ab_state"] = state
-    r["ab_l"] = f"https://www.abuseipdb.com/check/{ip}"
-    if state == "ok":
-        r["ab_s"] = data.get("abuseConfidenceScore", 0)
-        return data
-    r["notes"].append(f"AbuseIPDB: {data if state == 'error' else 'IP sin datos'}")
-    return {}
-
-
-def _analyze(item, cfg):
-    ioc, tipo = item["ioc"], item["tipo"]
-    r = new_result(item)
-
-    if tipo == "IP":
-        endpoint, vt_id, gui = "ip_addresses", ioc, f"ip-address/{ioc}"
-    elif tipo == "Hash":
-        endpoint, vt_id, gui = "files", ioc, f"file/{ioc}"
-    elif tipo == "Dominio":
-        endpoint, vt_id, gui = "domains", ioc, f"domain/{ioc}"
-    else:
-        vt_id = vt_url_id(ioc)
-        endpoint, gui = "urls", f"url/{vt_id}"
-    r["vt_l"] = f"https://www.virustotal.com/gui/{gui}"
-
-    state, payload = cached(("vt", endpoint, vt_id), cfg["cache_s"], lambda: vt_fetch(endpoint, vt_id))
-    r["vt_state"] = state
-    attrs = payload if state == "ok" else {}
-    if state == "ok":
-        stats = attrs.get("last_analysis_stats", {}) or {}
-        r["vt_m"] = stats.get("malicious", 0)
-        r["vt_s"] = stats.get("suspicious", 0)
-        r["vt_t"] = sum(stats.values())
-        r["vt_txt"] = r["vt_l"]
-    elif state == "notfound":
-        r["vt_txt"] = "No encontrado en VirusTotal"
-        r["notes"].append("No encontrado en VirusTotal: esto NO implica que sea benigno.")
-    else:
-        r["vt_txt"] = f"No disponible ({payload})"
-        r["notes"].append(f"VirusTotal: {payload}. Veredicto no concluyente.")
-
-    ab_for_verdict = None
-
-    if tipo == "IP":
-        a = lookup_abuse(r, ioc, cfg)
-        ab_for_verdict = r["ab_s"]
-        code = a.get("countryCode") or attrs.get("country") or "N/A"
-        pais = get_full_country_name(code)
-        asn = attrs.get("asn")
-        owner = attrs.get("as_owner") or "N/A"
-        asn_txt = f"AS{asn} {owner}" if asn else owner
-        reports = a.get("totalReports")
-        last = (a.get("lastReportedAt") or "")[:10] or "N/A"
-        hosts = ", ".join(a.get("hostnames", []) or []) or "N/A"
-        r["ctx"] = [
-            ("Uso detectado", a.get("usageType") or "N/A"),
-            ("Proveedor (ISP)", a.get("isp") or "N/A"),
-            ("ASN / Propietario", asn_txt),
-            ("País", pais),
-            ("Hostname", defang_text(hosts)),
-            ("Reportes Abuse (90d)", f"{reports} (último: {last})" if reports is not None else "N/A"),
-            ("Reputación VT", attrs.get("reputation", "N/A")),
-        ]
-        r["row"] = {
-            "IP": ioc, "País": pais, "ISP": a.get("isp") or "N/A", "ASN": asn_txt,
-            "Abuse": f"{r['ab_s']}%" if r["ab_s"] is not None else "N/A",
-            "Reportes": reports if reports is not None else "N/A",
-        }
-
-    elif tipo == "Hash":
-        sig = attrs.get("signature_info") or {}
-        verified = sig.get("verified", "")
-        if not sig:
-            firma = "No firmado"
-        elif verified in ("Signed", "Valid"):
-            firma = "Válida"
-        else:
-            firma = f"No válida ({verified})" if verified else "No válida"
-        name = attrs.get("meaningful_name") or ("No encontrado en VT" if state != "ok" else "N/A")
-        familia = ((attrs.get("popular_threat_classification") or {}).get("suggested_threat_label")) or "N/A"
-        sha256 = attrs.get("sha256")
-        r["ctx"] = [
-            ("Tipo Archivo", attrs.get("type_description", "N/A")),
-            ("Nombre", name),
-            ("Firma Digital", firma if state == "ok" else "N/A"),
-            ("Familia (VT)", familia),
-            ("Primer envío a VT", fmt_date(attrs.get("first_submission_date"))),
-            ("Tamaño", fmt_size(attrs.get("size"))),
-        ]
-        if sha256 and sha256.lower() != ioc:
-            r["ctx"].append(("SHA256", sha256))
-        r["row"] = {"Hash": ioc, "Nombre": name, "Familia": familia,
-                    "Firmado": firma if state == "ok" else "N/A"}
-
-    else:  # Dominio / URL
-        host = ioc if tipo == "Dominio" else urlparse(ioc).hostname
-        rip, a, cdn = None, {}, False
-        if cfg["resolve_dns"] and host:
-            rip = resolve_host(host)
-            if rip and ipaddress.ip_address(rip).is_global:
-                a = lookup_abuse(r, rip, cfg)
-                isp = (a.get("isp") or "").lower()
-                cdn = any(k in isp for k in CDN_KEYWORDS)
-                if cdn:
-                    r["notes"].append("La IP resuelta pertenece a un CDN/hosting compartido: "
-                                      "su score de AbuseIPDB no se usa en el veredicto.")
-                else:
-                    ab_for_verdict = r["ab_s"]
-            elif rip:
-                r["notes"].append("El dominio resuelve a una IP privada/reservada.")
-            else:
-                r["notes"].append("No se pudo resolver el DNS del dominio.")
-
-        cats = join_categories(attrs.get("categories"))
-        ctx = []
-        if tipo == "Dominio":
-            created = attrs.get("creation_date")
-            d = age_days(created)
-            age_txt = f"{fmt_date(created)} ({d} días)" if d is not None else "N/A"
-            if d is not None and d < 30:
-                r["notes"].append(f"Dominio muy reciente ({d} días): señal habitual de phishing/malware.")
-            ctx += [("Creación", age_txt), ("Registrar", attrs.get("registrar") or "N/A")]
-        else:
-            final = attrs.get("last_final_url")
-            if final and final != ioc:
-                ctx.append(("URL final", defang_ioc(final, "URL")))
-        ctx.append(("Categoría", cats))
-        ctx.append(("Reputación VT", attrs.get("reputation", "N/A")))
-        if rip:
-            ctx.append(("IP Resuelta", defang_text(rip)))
-            if a:
-                ctx.append(("Proveedor (ISP)", a.get("isp") or "N/A"))
-                ctx.append(("AbuseIPDB (IP resuelta)", f"{r['ab_s']}%" + (" [CDN, informativo]" if cdn else "")))
-        r["ctx"] = ctx
-        r["row"] = {
-            "URL/Dominio" if tipo == "URL" else "Dominio": ioc,
-            "Categoría": cats, "IP Resuelta": rip or "N/A",
-            "Abuse (IP)": f"{r['ab_s']}%" if r["ab_s"] is not None else "N/A",
-        }
-
-    r["verd"] = get_verdict(state == "ok", r["vt_m"], r["vt_s"], ab_for_verdict, cfg["th"])
-    r["row"] = {
-        "Estado": f"{ICONS[r['verd']]} {r['verd']}",
-        **r["row"],
-        "VT": f"{r['vt_m']}/{r['vt_t']}" if state == "ok" else "N/D",
-        "VirusTotal": r["vt_l"] if state == "ok" else None,
-        "AbuseIPDB": r["ab_l"] if r["ab_state"] == "ok" else None,
-    }
-    return r
-
-
-def analyze(item, cfg):
-    try:
-        return _analyze(item, cfg)
-    except Exception as e:  # un IOC con fallo no debe tumbar el lote
-        r = new_result(item)
-        r["notes"].append(f"Error interno al analizar: {type(e).__name__}")
-        r["vt_txt"] = "No disponible"
-        r["row"] = {"Estado": f"{ICONS['Sin datos']} Sin datos", "IOC": item["ioc"], "VT": "N/D"}
-        return r
-
+def build_executive_summary(summary_list):
+    total = len(summary_list)
+    maliciosos = sum(1 for item in summary_list if item['verd'] == "Malicioso")
+    sospechosos = sum(1 for item in summary_list if item['verd'] == "Sospechoso")
+    
+    resumen = f"Resumen Analisis:\nTotal IOCs: {total} | Maliciosos: {maliciosos} | Sospechosos: {sospechosos}\n\n"
+    
+    for item in summary_list:
+        resumen += f"{item['tipo']}: {item['ioc']} ({item['verd']})\n"
+        resumen += f"  - VirusTotal: {item['vt_l']}\n"
+        if item.get('ab_l'): 
+            resumen += f"  - AbuseIP: {item['ab_l']}\n\n"
+    resumen += "\n" + "═"*60 + "\n\n"
+    return resumen
 
 # =========================
-# REPORTES
+# CONSTRUCCIÓN DE REPORTES
 # =========================
-def build_executive_summary(results, generated):
-    total = len(results)
-    c = {k: sum(1 for x in results if x["verd"] == k) for k in SEVERITY}
-    out = f"Resumen Análisis ({generated})\n"
-    out += (f"Total IOCs: {total} | Maliciosos: {c['Malicioso']} | Sospechosos: {c['Sospechoso']} | "
-            f"Sin datos: {c['Sin datos']}\n\n")
-    for x in results:
-        out += f"{x['tipo']}: {x['shown']} ({x['verd']})\n"
-        out += f"  - VirusTotal: {x['vt_txt']}\n"
-        if x["ab_l"] and x["ab_state"] == "ok":
-            out += f"  - AbuseIPDB: {x['ab_l']}\n"
-        out += "\n"
-    out += "═" * 60 + "\n\n"
-    return out
+def build_context_block(ioc_type, vt_m, vt_t, details):
+    text = f"REPUTACIÓN Y CONTEXTO\n"
+    text += f"● VirusTotal:  {vt_m}/{vt_t} detecciones\n"
+    if "ab_s" in details: text += f"● AbuseIPDB Score:  {details['ab_s']}%\n"
+    
+    if ioc_type == "IP" or "Resolved_IP" in details:
+        # Ofuscamos la IP resuelta también si existe
+        res_ip = details.get('Resolved_IP', 'N/A')
+        if res_ip != 'N/A': res_ip = res_ip.replace(".", "[.]")
+        
+        if "Resolved_IP" in details: text += f"● IP Resuelta:      {res_ip}\n"
+        text += f"● Uso detectado:    {details.get('UsageType', 'N/A')}\n"
+        text += f"● Proveedor (ISP):  {details.get('ISP', 'N/A')}\n"
+        text += f"● País:             {details.get('CountryName', 'N/A')}\n"
+        text += f"● Hostname:         {details.get('Hostname', 'N/A')}\n"
+    elif ioc_type == "Hash":
+        text += f"● Tipo Archivo:     {details.get('FileType', 'N/A')}\n"
+        text += f"● Nombre:           {details.get('FileName', 'N/A')}\n"
+        text += f"● Firma Digital:    {details.get('Firmado', 'N/A')}\n"
+    elif ioc_type == "URL":
+        text += f"● Categoría:        {details.get('Category', 'N/A')}\n"
+    return text
 
+def build_internal_block(ioc, ioc_type, verd, vt_m, vt_t, vt_l, details, whois_text, ab_l):
+    text = f"╔════════════════════════════════════════════════════════════╗\n"
+    text += f"   ANALISIS INTERNO SOC - {verd.upper()}\n"
+    text += f"╚════════════════════════════════════════════════════════════╝\n\n"
+    text += f"● IOC ANALIZADO: {ioc}\n"
+    text += f"● TIPO:          {ioc_type}\n\n"
+    text += build_context_block(ioc_type, vt_m, vt_t, details)
+    if whois_text:
+        text += f"\n WHOIS / REGISTRO\n{whois_text}\n"
+    text += f"\n ENLACES\n- VirusTotal: {vt_l}\n"
+    if ab_l: text += f"- AbuseIP: {ab_l}\n"
+    text += "\n" + "═"*60 + "\n\n"
+    return text
 
-def build_context_block(r):
-    t = "REPUTACIÓN Y CONTEXTO\n"
-    if r["vt_state"] == "ok":
-        t += f"● VirusTotal:       {r['vt_m']}/{r['vt_t']} detecciones (sospechosas: {r['vt_s']})\n"
-    else:
-        t += "● VirusTotal:       sin datos\n"
-    if r["ab_s"] is not None:
-        t += f"● AbuseIPDB Score:  {r['ab_s']}%\n"
-    for label, value in r["ctx"]:
-        t += f"● {label + ':':<18} {value}\n"
-    if r["notes"]:
-        t += "\nNOTAS\n" + "".join(f"- {n}\n" for n in r["notes"])
-    return t
-
-
-def build_links(r):
-    t = "\n ENLACES\n"
-    t += f"- VirusTotal: {r['vt_l'] if r['vt_state'] == 'ok' else r['vt_txt']}\n"
-    if r["ab_l"] and r["ab_state"] == "ok":
-        t += f"- AbuseIPDB: {r['ab_l']}\n"
-    return t
-
-
-def build_internal_block(r):
-    t = "╔════════════════════════════════════════════════════════════╗\n"
-    t += f"   ANALISIS INTERNO SOC - {r['verd'].upper()}\n"
-    t += "╚════════════════════════════════════════════════════════════╝\n\n"
-    t += f"● IOC ANALIZADO: {r['shown']}\n● TIPO:          {r['tipo']}\n\n"
-    t += build_context_block(r) + build_links(r)
-    t += "\n" + "═" * 60 + "\n\n"
-    return t
-
-
-def build_analysis_block(r):
-    t = f" ANÁLISIS IOC - {r['shown']}\nRESULTADO: {r['verd'].upper()}\n\n"
-    t += build_context_block(r) + build_links(r)
-    t += "\n" + "═" * 60 + "\n\n"
-    return t
-
+def build_analysis_block(ioc, ioc_type, verd, vt_m, vt_t, vt_l, details, ab_l):
+    text = f" ANÁLISIS IOC - {ioc}\n"
+    text += f"RESULTADO: {verd.upper()}\n\n"
+    text += build_context_block(ioc_type, vt_m, vt_t, details)
+    text += f"\n ENLACES\n- VirusTotal: {vt_l}\n"
+    if ab_l: text += f"- AbuseIP: {ab_l}\n"
+    text += "\n" + "═"*60 + "\n\n"
+    return text
 
 def render_copy_box(title: str, text: str, unique_key: str):
     st.subheader(title)
-    escaped = html.escape(text)
-    comp = f"""
-    <textarea id="{unique_key}" readonly style="width:100%;height:400px;padding:15px;background:#0b0e14;color:#00ff41;font-family:monospace;border-radius:8px;border:1px solid #2d333b;">{escaped}</textarea>
-    <button onclick="const t=document.getElementById('{unique_key}');t.select();(navigator.clipboard?navigator.clipboard.writeText(t.value):Promise.reject()).catch(()=>document.execCommand('copy'));" style="margin-top:10px;background:#238636;color:white;border:none;padding:10px 20px;border-radius:6px;cursor:pointer;font-weight:bold;">Copiar {title}</button>
+    escaped_text = html.escape(text)
+    comp_html = f"""
+    <textarea id="{unique_key}" readonly style="width: 100%; height: 400px; padding: 15px; background: #0b0e14; color: #00ff41; font-family: monospace; border-radius: 8px; border: 1px solid #2d333b;">{escaped_text}</textarea>
+    <button onclick="navigator.clipboard.writeText(document.getElementById('{unique_key}').value)" style="margin-top: 10px; background: #238636; color: white; border: none; padding: 10px 20px; border-radius: 6px; cursor: pointer; font-weight: bold;">Copiar {title}</button>
     """
-    components.html(comp, height=480)
-
+    components.html(comp_html, height=480)
 
 # =========================
-# UI
+# LÓGICA PRINCIPAL
 # =========================
-def stretch(fn, *args, **kwargs):
-    """Compatibilidad: width='stretch' (nuevo) o use_container_width (antiguo)."""
-    try:
-        return fn(*args, width="stretch", **kwargs)
-    except Exception:
-        return fn(*args, use_container_width=True, **kwargs)
+if "ioc_input" not in st.session_state: st.session_state["ioc_input"] = ""
+def clear_text(): st.session_state["ioc_input"] = ""
 
+c_in, c_cl = st.columns([5, 1])
+with c_in: raw_iocs = st.text_area("IOCs a analizar", key="ioc_input", height=100)
+with c_cl: 
+    st.write(" ")
+    st.write(" ")
+    st.button("Limpiar", on_click=clear_text, use_container_width=True)
 
-def check_password():
-    pwd = get_secret("APP_PASSWORD")
-    if not pwd or st.session_state.get("auth_ok"):
-        return
-    st.title("🛡️ SOC IOC Checker")
-    entered = st.text_input("Contraseña", type="password")
-    if entered:
-        if hmac.compare_digest(entered.encode(), str(pwd).encode()):
-            st.session_state["auth_ok"] = True
-            st.rerun()
-        else:
-            st.error("Contraseña incorrecta")
-    st.stop()
+if st.button("Iniciar Análisis", type="primary", use_container_width=True):
+    input_list = list(dict.fromkeys([x.strip() for x in raw_iocs.splitlines() if x.strip()]))
+    if not input_list: st.stop()
 
+    list_ips, list_hashes, list_urls = [], [], []
+    full_internal, full_analysis = "" , ""
+    summary_list = []
 
-def render_results(res):
-    results = res["items"]
-    if res["skipped"]:
-        with st.expander(f"⚠️ {len(res['skipped'])} entradas descartadas", expanded=True):
-            for orig, reason in res["skipped"]:
-                st.write(f"- `{orig}` → {reason}")
-    if not results:
-        st.info("No hay IOCs válidos que analizar.")
-        return
+    with st.spinner("Analizando..."):
+        for ioc in input_list:
+            t = detect_ioc_type(ioc)
+            if t == "Desconocido": continue
+            
+            vt_id = vt_url_id(ioc) if t == "URL" else ioc
+            v_res = requests.get(f"https://www.virustotal.com/api/v3/{'ip_addresses' if t=='IP' else 'files' if t=='Hash' else 'urls'}/{vt_id}", headers=VT_HEADERS)
+            
+            if v_res.status_code == 200:
+                v_attr = v_res.json().get("data", {}).get("attributes", {})
+                vt_m, vt_t = v_attr.get("last_analysis_stats", {}).get("malicious", 0), sum(v_attr.get("last_analysis_stats", {}).values())
+                vt_l = f"https://www.virustotal.com/gui/{'ip-address' if t=='IP' else 'file' if t=='Hash' else 'url'}/{vt_id}"
+                found_in_vt = True
+            else:
+                v_attr = {}
+                vt_m, vt_t = 0, 0
+                vt_l = "No encontrado en VirusTotal"
+                found_in_vt = False
+            
+            details, whois_info, ab_l = {}, "", None
 
-    counts = {k: sum(1 for x in results if x["verd"] == k) for k in SEVERITY}
-    m = st.columns(5)
-    m[0].metric("Total", len(results))
-    m[1].metric("🔴 Maliciosos", counts["Malicioso"])
-    m[2].metric("🟠 Sospechosos", counts["Sospechoso"])
-    m[3].metric("⚪ Sin datos", counts["Sin datos"])
-    m[4].metric("🟢 Bajo riesgo", counts["Bajo riesgo"])
+            if t == "IP":
+                a_res = requests.get("https://api.abuseipdb.com/api/v2/check", headers=ABUSE_HEADERS, params={"ipAddress": ioc})
+                a_data = a_res.json().get("data", {}) if a_res.status_code == 200 else {}
+                ab_s = a_data.get("abuseConfidenceScore", 0)
+                pais = get_full_country_name(a_data.get("countryCode", "N/A"))
+                isp = a_data.get("isp", "N/A")
+                verd = get_verdict(vt_m, ab_s)
+                ab_l = f"https://www.abuseipdb.com/check/{ioc}"
+                details.update({"ab_s": ab_s, "ISP": isp, "CountryName": pais, "UsageType": a_data.get("usageType", "N/A"), "Hostname": ", ".join(a_data.get("hostnames", [])) or "N/A"})
+                whois_info, _ = get_whois_info(ioc)
+                list_ips.append({"Estado": get_status_icon(verd), "IP": ioc, "País": pais, "ISP": isp, "Abuse": f"{ab_s}%", "VT": f"{vt_m}/{vt_t}", "VirusTotal": vt_l, "AbuseIPDB": ab_l})
 
-    ordered = sorted(results, key=lambda x: SEVERITY[x["verd"]])
-    groups = {t: [x["row"] for x in ordered if x["tipo"] == t] for t in ("IP", "Hash", "Dominio", "URL")}
+            elif t == "Hash":
+                if found_in_vt:
+                    sig = v_attr.get("signature_info", {})
+                    firm = "Válida" if sig.get("verified") == "Valid" else ("No válida" if sig else "No")
+                    filename = v_attr.get("meaningful_name", "N/A")
+                else:
+                    firm, filename = "N/A", "No encontrado en VT"
+                
+                verd = get_verdict(vt_m, 0)
+                details.update({"FileType": v_attr.get("type_description", "N/A"), "FileName": filename, "Firmado": firm})
+                list_hashes.append({"Estado": get_status_icon(verd), "Hash": ioc, "Nombre": filename, "Firmado": firm, "VirusTotal": f"{vt_m}/{vt_t}", "VirusTotal_Link": vt_l})
+
+            elif t == "URL":
+                try:
+                    domain = urlparse(ioc if "://" in ioc else "http://"+ioc).netloc
+                    rip = socket.gethostbyname(domain)
+                    a_res = requests.get("https://api.abuseipdb.com/api/v2/check", headers=ABUSE_HEADERS, params={"ipAddress": rip})
+                    a_data = a_res.json().get("data", {}) if a_res.status_code == 200 else {}
+                    ab_s = a_data.get("abuseConfidenceScore", 0)
+                    ab_l = f"https://www.abuseipdb.com/check/{rip}"
+                    details.update({"ab_s": ab_s, "Resolved_IP": rip, "ISP": a_data.get("isp", "N/A")})
+                except: ab_s = 0
+                verd = get_verdict(vt_m, ab_s)
+                whois_info, p_code = get_whois_info(ioc)
+                details.update({"Category": v_attr.get("categories", {}).get("Forcepoint", "N/A"), "CountryName": get_full_country_name(p_code)})
+                list_urls.append({"Estado": get_status_icon(verd), "URL/Dominio": ioc, "Categoría": details['Category'], "IP Resuelta": details.get('Resolved_IP', 'N/A'), "VirusTotal": vt_l, "AbuseIPDB": ab_l})
+
+            # --- GENERACIÓN DE REPORTES CON OFUSCACIÓN ---
+            ioc_display = defang_ioc(ioc, t)
+            
+            summary_list.append({"ioc": ioc_display, "tipo": t, "verd": verd, "vt_l": vt_l, "ab_l": ab_l})
+            full_internal += build_internal_block(ioc_display, t, verd, vt_m, vt_t, vt_l, details, whois_info, ab_l)
+            full_analysis += build_analysis_block(ioc_display, t, verd, vt_m, vt_t, vt_l, details, ab_l)
+
+    resumen_final = build_executive_summary(summary_list)
+    full_internal = resumen_final + full_internal
+    full_analysis = resumen_final + full_analysis
 
     st.header("📋 IOC Analizados")
-    tabs = st.tabs([
-        f"🌐 IPs ({len(groups['IP'])})", f"📄 Archivos ({len(groups['Hash'])})",
-        f"🏷️ Dominios ({len(groups['Dominio'])})", f"🔗 URLs ({len(groups['URL'])})",
-    ])
-    link_cfg = {
+    t_ip, t_hash, t_url = st.tabs([f"🌐 IPs ({len(list_ips)})", f"📄 Archivos ({len(list_hashes)})", f"🔗 URLs/Dominios ({len(list_urls)})"])
+    
+    link_config = {
         "VirusTotal": st.column_config.LinkColumn("VirusTotal", display_text="Ver"),
-        "AbuseIPDB": st.column_config.LinkColumn("AbuseIPDB", display_text="Ver"),
+        "VirusTotal_Link": st.column_config.LinkColumn("VirusTotal", display_text="Ver"),
+        "AbuseIPDB": st.column_config.LinkColumn("AbuseIPDB", display_text="Ver")
     }
-    for tab, key, label in zip(tabs, ("IP", "Hash", "Dominio", "URL"), ("IPs", "archivos", "dominios", "URLs")):
-        with tab:
-            if groups[key]:
-                stretch(st.dataframe, pd.DataFrame(groups[key]), hide_index=True, column_config=link_cfg)
-            else:
-                st.info(f"No se analizaron {label}.")
 
-    csv_df = pd.DataFrame([{
-        "Tipo": x["tipo"], "IOC": x["shown"], "Veredicto": x["verd"],
-        "VT_maliciosos": x["vt_m"], "VT_sospechosos": x["vt_s"], "VT_total": x["vt_t"],
-        "AbuseIPDB_score": x["ab_s"], "VT_link": x["vt_l"], "Notas": " | ".join(x["notes"]),
-    } for x in ordered])
-    st.download_button("⬇️ Exportar CSV", csv_df.to_csv(index=False).encode("utf-8-sig"),
-                       file_name="ioc_resultados.csv", mime="text/csv")
+    with t_ip: 
+        if list_ips: st.dataframe(pd.DataFrame(list_ips), use_container_width=True, hide_index=True, column_config=link_config)
+        else: st.info("No se analizaron IPs.")
+    with t_hash:
+        if list_hashes: st.dataframe(pd.DataFrame(list_hashes), use_container_width=True, hide_index=True, column_config=link_config)
+        else: st.info("No se analizaron archivos.")
+    with t_url:
+        if list_urls: st.dataframe(pd.DataFrame(list_urls), use_container_width=True, hide_index=True, column_config=link_config)
+        else: st.info("No se analizaron URLs.")
 
     st.divider()
     c1, c2 = st.columns(2)
-    with c1:
-        render_copy_box("Investigación Interna", res["internal"], "int_box")
-    with c2:
-        render_copy_box("Análisis de IOC", res["analysis"], "ana_box")
-
-
-check_password()
-
-VT_API = get_secret("VT_API")
-ABUSE_API = get_secret("ABUSE_API")
-if not VT_API:
-    st.error("Falta VT_API en los secrets de Streamlit.")
-    st.stop()
-
-st.title(f"🛡️ SOC IOC Checker v{APP_VERSION}")
-st.caption("Análisis de IOC con VirusTotal & AbuseIPDB")
-
-with st.sidebar:
-    st.header("⚙️ Configuración")
-    workers = st.slider("Hilos en paralelo", 1, 8, 4)
-    cache_min = st.slider("Caché (minutos)", 0, 240, 60, help="0 = desactivada")
-    resolve_dns = st.checkbox("Resolver DNS de dominios/URLs y consultar AbuseIPDB", True,
-                              help="Desactívalo si no quieres que tu servidor resuelva dominios del atacante.")
-    with st.expander("Umbrales del veredicto"):
-        th = {
-            "vt_mal": st.number_input("VT malicious ≥ → Malicioso", 1, 100, 5),
-            "vt_sus": st.number_input("VT malicious ≥ → Sospechoso", 1, 100, 1),
-            "vt_susp_flag": st.number_input("VT suspicious ≥ → Sospechoso", 1, 100, 3),
-            "ab_mal": st.number_input("AbuseIPDB ≥ → Malicioso", 1, 100, 80),
-            "ab_sus": st.number_input("AbuseIPDB ≥ → Sospechoso", 1, 100, 25),
-        }
-    if not ABUSE_API:
-        st.warning("Sin ABUSE_API: no se consultará AbuseIPDB.")
-    st.warning("⚠️ VirusTotal es público: no consultes URLs internas ni con tokens/parámetros sensibles.")
-
-cfg = {"cache_s": int(cache_min) * 60, "resolve_dns": resolve_dns, "th": th}
-
-if "ioc_input" not in st.session_state:
-    st.session_state["ioc_input"] = ""
-if "up_n" not in st.session_state:
-    st.session_state["up_n"] = 0
-
-
-def clear_all():
-    st.session_state["ioc_input"] = ""
-    st.session_state["up_n"] += 1
-    st.session_state.pop("results", None)
-
-
-c_in, c_cl = st.columns([5, 1])
-with c_in:
-    raw_iocs = st.text_area(
-        "IOCs a analizar", key="ioc_input", height=120,
-        placeholder="Uno por línea. Admite IPs, dominios, URLs, hashes (MD5/SHA1/SHA256)\n"
-                    "y formatos ofuscados: hxxp://evil[.]com  |  1[.]2[.]3[.]4",
-    )
-with c_cl:
-    st.write(" ")
-    st.write(" ")
-    stretch(st.button, "Limpiar", on_click=clear_all)
-
-uploaded = st.file_uploader("…o sube un .txt/.csv con IOCs (uno por línea)", type=["txt", "csv"],
-                            key=f"up_{st.session_state['up_n']}")
-
-if stretch(st.button, "Iniciar Análisis", type="primary"):
-    text = raw_iocs
-    if uploaded is not None:
-        text += "\n" + uploaded.getvalue().decode("utf-8", errors="ignore")
-
-    items, skipped = prepare_iocs(text)
-    if not items and not skipped:
-        st.warning("Introduce al menos un IOC.")
-        st.stop()
-
-    results = []
-    if items:
-        n = len(items)
-        prog = st.progress(0.0, text="Analizando...")
-        slots = [None] * n
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            futs = {ex.submit(analyze, it, cfg): i for i, it in enumerate(items)}
-            for k, f in enumerate(as_completed(futs), 1):
-                slots[futs[f]] = f.result()
-                prog.progress(k / n, text=f"Analizando {k}/{n}...")
-        prog.empty()
-        results = slots
-
-    generated = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    summary = build_executive_summary(results, generated) if results else ""
-    st.session_state["results"] = {
-        "items": results,
-        "skipped": skipped,
-        "internal": summary + "".join(build_internal_block(r) for r in results),
-        "analysis": summary + "".join(build_analysis_block(r) for r in results),
-    }
-
-# Los resultados se pintan fuera del botón: sobreviven a cualquier rerun de Streamlit
-if "results" in st.session_state:
-    render_results(st.session_state["results"])
+    with c1: render_copy_box("Investigación Interna", full_internal, "int_box")
+    with c2: render_copy_box("Análisis de IOC", full_analysis, "ana_box")
