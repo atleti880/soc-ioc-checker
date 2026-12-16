@@ -18,7 +18,7 @@ import requests
 import streamlit as st
 import streamlit.components.v1 as components
 
-APP_VERSION = "4.0"
+APP_VERSION = "4.1"
 
 st.set_page_config(page_title=f"SOC IOC Checker v{APP_VERSION}", page_icon="🛡️", layout="wide")
 
@@ -39,8 +39,8 @@ CDN_KEYWORDS = (
     "microsoft", "azure", "incapsula", "imperva", "stackpath", "edgecast",
 )
 
-SEVERITY = {"Malicioso": 0, "Sospechoso": 1, "Sin datos": 2, "Bajo riesgo": 3}
-ICONS = {"Malicioso": "🔴", "Sospechoso": "🟠", "Bajo riesgo": "🟢", "Sin datos": "⚪"}
+SEVERITY = {"Malicioso": 0, "Sospechoso": 1, "Sin datos": 2, "Sin detecciones": 3}
+ICONS = {"Malicioso": "🔴", "Sospechoso": "🟠", "Sin detecciones": "🟢", "Sin datos": "⚪"}
 
 
 # =========================
@@ -48,7 +48,8 @@ ICONS = {"Malicioso": "🔴", "Sospechoso": "🟠", "Bajo riesgo": "🟢", "Sin 
 # =========================
 @st.cache_resource
 def get_store():
-    return {"lock": threading.Lock(), "cache": {}, "vt_calls": deque()}
+    return {"lock": threading.Lock(), "cache": {}, "vt_calls": deque(),
+            "vt_block_until": 0.0, "vt_exhausted_until": 0.0}
 
 
 STORE = get_store()
@@ -72,19 +73,21 @@ def cached(key, ttl, fn):
 
 
 def vt_wait(limit_per_min: int):
-    """Limitador deslizante: respeta el cupo de VT entre todos los hilos."""
-    if limit_per_min <= 0:
-        return
+    """Respeta el cooldown tras un 429 y el cupo por minuto, compartido entre todos los hilos."""
     while True:
         with STORE["lock"]:
             now = time.time()
-            q = STORE["vt_calls"]
-            while q and now - q[0] > 60:
-                q.popleft()
-            if len(q) < limit_per_min:
-                q.append(now)
-                return
-            wait = 60 - (now - q[0]) + 0.2
+            wait = STORE.get("vt_block_until", 0.0) - now
+            if wait <= 0:
+                if limit_per_min <= 0:
+                    return
+                q = STORE["vt_calls"]
+                while q and now - q[0] > 62:
+                    q.popleft()
+                if len(q) < limit_per_min:
+                    q.append(now)
+                    return
+                wait = 62 - (now - q[0]) + 0.2
         time.sleep(max(wait, 0.2))
 
 
@@ -254,25 +257,47 @@ def get_secret(name):
         return None
 
 
-def vt_fetch(endpoint: str, vt_id: str, rate: int):
-    """Devuelve (estado, payload). Estados: ok | notfound | error."""
-    vt_wait(rate)
+def vt_error_detail(r):
     try:
-        r = requests.get(f"{VT_BASE}/{endpoint}/{vt_id}", headers={"x-apikey": VT_API}, timeout=TIMEOUT)
-    except requests.RequestException:
-        return "error", "Error de conexión con VirusTotal"
-    if r.status_code == 200:
+        e = r.json().get("error", {})
+        return f"{e.get('code', '')}: {e.get('message', '')}".strip(": ")
+    except Exception:
+        return ""
+
+
+def vt_fetch(endpoint: str, vt_id: str, rate: int):
+    """Devuelve (estado, payload). Estados: ok | notfound | error. Reintenta con espera ante un 429."""
+    with STORE["lock"]:
+        exhausted = STORE.get("vt_exhausted_until", 0.0) - time.time()
+    if exhausted > 0:
+        return "error", (f"VirusTotal sigue limitando peticiones (429); reintenta en ~{int(exhausted)} s "
+                         "con el botón Reintentar")
+    for attempt in range(3):
+        vt_wait(rate)
         try:
-            return "ok", r.json().get("data", {}).get("attributes", {})
-        except ValueError:
-            return "error", "Respuesta inválida de VirusTotal"
-    if r.status_code == 404:
-        return "notfound", {}
-    if r.status_code == 429:
-        return "error", "Cuota de VirusTotal agotada (429)"
-    if r.status_code in (401, 403):
-        return "error", f"API key de VirusTotal rechazada ({r.status_code})"
-    return "error", f"Error de VirusTotal ({r.status_code})"
+            r = requests.get(f"{VT_BASE}/{endpoint}/{vt_id}", headers={"x-apikey": VT_API}, timeout=TIMEOUT)
+        except requests.RequestException:
+            return "error", "Error de conexión con VirusTotal"
+        if r.status_code == 429:
+            if attempt < 2:
+                with STORE["lock"]:  # pausa global: todos los hilos esperan a que se libere el cupo
+                    STORE["vt_block_until"] = max(STORE.get("vt_block_until", 0.0), time.time() + 62)
+                continue
+            with STORE["lock"]:
+                STORE["vt_exhausted_until"] = time.time() + 300
+            detail = vt_error_detail(r)
+            return "error", "Cuota de VirusTotal agotada (429)" + (f" - {detail}" if detail else "")
+        if r.status_code == 200:
+            try:
+                return "ok", r.json().get("data", {}).get("attributes", {})
+            except ValueError:
+                return "error", "Respuesta inválida de VirusTotal"
+        if r.status_code == 404:
+            return "notfound", {}
+        if r.status_code in (401, 403):
+            return "error", f"API key de VirusTotal rechazada ({r.status_code})"
+        return "error", f"Error de VirusTotal ({r.status_code})"
+    return "error", "Error de VirusTotal"
 
 
 def abuse_fetch(ip: str):
@@ -302,15 +327,29 @@ def abuse_fetch(ip: str):
 # =========================
 # VEREDICTO
 # =========================
-def get_verdict(vt_ok, vt_m, vt_s, ab_s, th):
-    ab = ab_s if ab_s is not None else 0
-    if vt_m >= th["vt_mal"] or ab >= th["ab_mal"]:
+def get_verdict(vt_ok, vt_m, vt_s, vt_t, ab_s, ab_reports, dom_age, th):
+    """Veredicto combinando umbral absoluto, ratio de motores, corroboración entre fuentes,
+    número mínimo de reportes en AbuseIPDB y antigüedad del dominio."""
+    ab = ab_s or 0
+    ratio = (vt_m / vt_t * 100) if vt_t else 0
+
+    if (
+        vt_m >= th["vt_mal"]
+        or (vt_m >= 2 and ratio >= th["vt_ratio"])                       # ratio solo con >=2 detecciones
+        or (vt_m >= th["vt_sus"] and ab >= th["ab_sus"])                 # corroboración VT + AbuseIPDB
+        or (ab >= th["ab_mal"] and (ab_reports or 0) >= th["ab_reports"])  # score alto con reportes suficientes
+    ):
         return "Malicioso"
-    if vt_m >= th["vt_sus"] or vt_s >= th["vt_susp_flag"] or ab >= th["ab_sus"]:
+
+    if (
+        vt_m >= th["vt_sus"]
+        or vt_s >= th["vt_susp_flag"]
+        or ab >= th["ab_sus"]
+        or (dom_age is not None and dom_age < th["new_dom_days"] and vt_m >= 1)
+    ):
         return "Sospechoso"
-    if not vt_ok:
-        return "Sin datos"
-    return "Bajo riesgo"
+
+    return "Sin detecciones" if vt_ok else "Sin datos"
 
 
 # =========================
@@ -368,10 +407,13 @@ def _analyze(item, cfg):
         r["notes"].append(f"VirusTotal: {payload}. Veredicto no concluyente.")
 
     ab_for_verdict = None
+    ab_reports = None
+    dom_age = None
 
     if tipo == "IP":
         a = lookup_abuse(r, ioc, cfg)
         ab_for_verdict = r["ab_s"]
+        ab_reports = a.get("totalReports")
         code = a.get("countryCode") or attrs.get("country") or "N/A"
         pais = get_full_country_name(code)
         asn = attrs.get("asn")
@@ -434,6 +476,7 @@ def _analyze(item, cfg):
                                       "su score de AbuseIPDB no se usa en el veredicto.")
                 else:
                     ab_for_verdict = r["ab_s"]
+                    ab_reports = a.get("totalReports")
             elif rip:
                 r["notes"].append("El dominio resuelve a una IP privada/reservada.")
             else:
@@ -444,8 +487,9 @@ def _analyze(item, cfg):
         if tipo == "Dominio":
             created = attrs.get("creation_date")
             d = age_days(created)
+            dom_age = d
             age_txt = f"{fmt_date(created)} ({d} días)" if d is not None else "N/A"
-            if d is not None and d < 30:
+            if d is not None and d < cfg["th"]["new_dom_days"]:
                 r["notes"].append(f"Dominio muy reciente ({d} días): señal habitual de phishing/malware.")
             ctx += [("Creación", age_txt), ("Registrar", attrs.get("registrar") or "N/A")]
         else:
@@ -466,7 +510,10 @@ def _analyze(item, cfg):
             "Abuse (IP)": f"{r['ab_s']}%" if r["ab_s"] is not None else "N/A",
         }
 
-    r["verd"] = get_verdict(state == "ok", r["vt_m"], r["vt_s"], ab_for_verdict, cfg["th"])
+    r["verd"] = get_verdict(state == "ok", r["vt_m"], r["vt_s"], r["vt_t"], ab_for_verdict,
+                            ab_reports, dom_age, cfg["th"])
+    if r["verd"] == "Sin detecciones" and r["vt_m"] == 1:
+        r["notes"].append("1 detección aislada en VT: posible falso positivo, revisar manualmente.")
     r["row"] = {
         "Estado": f"{ICONS[r['verd']]} {r['verd']}",
         **r["row"],
@@ -568,6 +615,34 @@ def stretch(fn, *args, **kwargs):
         return fn(*args, use_container_width=True, **kwargs)
 
 
+def run_analysis(items, cfg):
+    n = len(items)
+    if cfg["vt_rate"] and n > cfg["vt_rate"]:
+        mins = math.ceil((n - cfg["vt_rate"]) / cfg["vt_rate"])
+        st.info(f"{n} IOCs con límite de {cfg['vt_rate']}/min en VT: tardará ~{mins} min "
+                "(los repetidos salen de la caché).")
+    prog = st.progress(0.0, text="Analizando...")
+    slots = [None] * n
+    with ThreadPoolExecutor(max_workers=cfg["workers"]) as ex:
+        futs = {ex.submit(analyze, it, cfg): i for i, it in enumerate(items)}
+        for k, f in enumerate(as_completed(futs), 1):
+            slots[futs[f]] = f.result()
+            prog.progress(k / n, text=f"Analizando {k}/{n}...")
+    prog.empty()
+    return slots
+
+
+def build_state(results, skipped):
+    generated = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    summary = build_executive_summary(results, generated) if results else ""
+    return {
+        "items": results,
+        "skipped": skipped,
+        "internal": summary + "".join(build_internal_block(r) for r in results),
+        "analysis": summary + "".join(build_analysis_block(r) for r in results),
+    }
+
+
 def check_password():
     pwd = get_secret("APP_PASSWORD")
     if not pwd or st.session_state.get("auth_ok"):
@@ -599,7 +674,24 @@ def render_results(res):
     m[1].metric("🔴 Maliciosos", counts["Malicioso"])
     m[2].metric("🟠 Sospechosos", counts["Sospechoso"])
     m[3].metric("⚪ Sin datos", counts["Sin datos"])
-    m[4].metric("🟢 Bajo riesgo", counts["Bajo riesgo"])
+    m[4].metric("🟢 Sin detecciones", counts["Sin detecciones"])
+
+    err_idx = [i for i, x in enumerate(results) if x["vt_state"] == "error"]
+    if err_idx:
+        st.warning(
+            f"{len(err_idx)} IOC(s) sin respuesta de VirusTotal (veredicto no concluyente). Si el error es 429 y "
+            "tu consumo diario es bajo, es el límite por minuto (4/min en la API gratuita): comprueba si la "
+            "misma API key se usa en otras herramientas o en otra instancia de la app, y baja el límite en el sidebar."
+        )
+        if stretch(st.button, "🔁 Reintentar IOCs sin respuesta de VT", key="retry_vt"):
+            with STORE["lock"]:
+                STORE["vt_exhausted_until"] = 0.0
+            retry_items = [{"ioc": results[i]["ioc"], "orig": results[i]["ioc"], "tipo": results[i]["tipo"]}
+                           for i in err_idx]
+            for i, new_r in zip(err_idx, run_analysis(retry_items, cfg)):
+                results[i] = new_r
+            st.session_state["results"] = build_state(results, res["skipped"])
+            st.rerun()
 
     ordered = sorted(results, key=lambda x: SEVERITY[x["verd"]])
     groups = {t: [x["row"] for x in ordered if x["tipo"] == t] for t in ("IP", "Hash", "Dominio", "URL")}
@@ -649,8 +741,9 @@ st.caption("Análisis de IOC con VirusTotal & AbuseIPDB")
 
 with st.sidebar:
     st.header("⚙️ Configuración")
-    vt_rate = st.number_input("Límite VT (consultas/min)", 0, 1000, 4,
-                              help="API gratuita: 4/min y 500/día. 0 = sin límite.")
+    vt_rate = st.number_input("Límite VT (consultas/min)", 0, 1000, 3,
+                              help="API gratuita: 4/min y 500/día. Si la misma API key se usa en otras herramientas, "
+                                   "baja este valor (2-3). 0 = sin límite.")
     workers = st.slider("Hilos en paralelo", 1, 8, 4)
     cache_min = st.slider("Caché (minutos)", 0, 240, 60, help="0 = desactivada")
     resolve_dns = st.checkbox("Resolver DNS de dominios/URLs y consultar AbuseIPDB", True,
@@ -658,16 +751,26 @@ with st.sidebar:
     with st.expander("Umbrales del veredicto"):
         th = {
             "vt_mal": st.number_input("VT malicious ≥ → Malicioso", 1, 100, 5),
-            "vt_sus": st.number_input("VT malicious ≥ → Sospechoso", 1, 100, 1),
+            "vt_sus": st.number_input("VT malicious ≥ → Sospechoso", 1, 100, 2),
             "vt_susp_flag": st.number_input("VT suspicious ≥ → Sospechoso", 1, 100, 3),
-            "ab_mal": st.number_input("AbuseIPDB ≥ → Malicioso", 1, 100, 80),
-            "ab_sus": st.number_input("AbuseIPDB ≥ → Sospechoso", 1, 100, 25),
+            "vt_ratio": st.number_input("VT % de motores (con ≥2 detecciones) → Malicioso", 1, 100, 10),
+            "ab_mal": st.number_input("AbuseIPDB score ≥ → Malicioso", 1, 100, 80),
+            "ab_reports": st.number_input("AbuseIPDB: reportes mínimos para Malicioso", 0, 1000, 10),
+            "ab_sus": st.number_input("AbuseIPDB score ≥ → Sospechoso", 1, 100, 25),
+            "new_dom_days": st.number_input("Dominio nuevo (días) + 1 detección → Sospechoso", 0, 3650, 30),
         }
+        if th["vt_sus"] > th["vt_mal"]:
+            st.error("El umbral Sospechoso de VT no puede superar al de Malicioso: se usa el de Malicioso.")
+            th["vt_sus"] = th["vt_mal"]
+        if th["ab_sus"] > th["ab_mal"]:
+            st.error("El umbral Sospechoso de AbuseIPDB no puede superar al de Malicioso: se usa el de Malicioso.")
+            th["ab_sus"] = th["ab_mal"]
     if not ABUSE_API:
         st.warning("Sin ABUSE_API: no se consultará AbuseIPDB.")
     st.warning("⚠️ VirusTotal es público: no consultes URLs internas ni con tokens/parámetros sensibles.")
 
-cfg = {"vt_rate": int(vt_rate), "cache_s": int(cache_min) * 60, "resolve_dns": resolve_dns, "th": th}
+cfg = {"vt_rate": int(vt_rate), "cache_s": int(cache_min) * 60, "resolve_dns": resolve_dns,
+       "th": th, "workers": int(workers)}
 
 if "ioc_input" not in st.session_state:
     st.session_state["ioc_input"] = ""
@@ -706,31 +809,10 @@ if stretch(st.button, "Iniciar Análisis", type="primary"):
         st.warning("Introduce al menos un IOC.")
         st.stop()
 
-    results = []
-    if items:
-        n = len(items)
-        if cfg["vt_rate"] and n > cfg["vt_rate"]:
-            mins = math.ceil((n - cfg["vt_rate"]) / cfg["vt_rate"])
-            st.info(f"{n} IOCs con límite de {cfg['vt_rate']}/min en VT: tardará ~{mins} min "
-                    "(los repetidos salen de la caché).")
-        prog = st.progress(0.0, text="Analizando...")
-        slots = [None] * n
-        with ThreadPoolExecutor(max_workers=workers) as ex:
-            futs = {ex.submit(analyze, it, cfg): i for i, it in enumerate(items)}
-            for k, f in enumerate(as_completed(futs), 1):
-                slots[futs[f]] = f.result()
-                prog.progress(k / n, text=f"Analizando {k}/{n}...")
-        prog.empty()
-        results = slots
-
-    generated = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    summary = build_executive_summary(results, generated) if results else ""
-    st.session_state["results"] = {
-        "items": results,
-        "skipped": skipped,
-        "internal": summary + "".join(build_internal_block(r) for r in results),
-        "analysis": summary + "".join(build_analysis_block(r) for r in results),
-    }
+    with STORE["lock"]:
+        STORE["vt_exhausted_until"] = 0.0
+    results = run_analysis(items, cfg) if items else []
+    st.session_state["results"] = build_state(results, skipped)
 
 # Los resultados se pintan fuera del botón: sobreviven a cualquier rerun de Streamlit
 if "results" in st.session_state:
