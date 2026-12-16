@@ -381,4 +381,3 @@ if st.button("Iniciar Análisis", type="primary", use_container_width=True):
         render_copy_box("Investigación Interna", full_internal, "int_box")
     with c2:
         render_copy_box("Análisis de IOC", full_analysis, "ana_box")
-```[cite: 1]
