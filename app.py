@@ -114,7 +114,7 @@ def build_executive_summary(summary_list):
 
     for item in summary_list:
         resumen += f"{item['tipo']}: {item['ioc']} ({item['verd']})\n"
-        resumen += f"  - VirusTotal: {item['vt_l']}\n"
+        resumen += f"  - VirusTotal: {item['vt_summary']}\n"
         if item.get("ab_l"):
             resumen += f"  - AbuseIP: {item['ab_l']}\n\n"
     resumen += "\n" + "═" * 60 + "\n\n"
@@ -123,9 +123,12 @@ def build_executive_summary(summary_list):
 # =========================
 # CONSTRUCCIÓN DE REPORTES
 # =========================
-def build_context_block(ioc_type, vt_m, vt_t, details):
+def build_context_block(ioc_type, vt_m, vt_t, vt_status_label, manual_vt_check, details):
     text = "REPUTACIÓN Y CONTEXTO\n"
-    text += f"● VirusTotal:  {vt_m}/{vt_t} detecciones\n"
+    if manual_vt_check:
+        text += f"● VirusTotal:  {vt_status_label} - Revisar manualmente\n"
+    else:
+        text += f"● VirusTotal:  {vt_m}/{vt_t} detecciones\n"
     if "ab_s" in details:
         text += f"● AbuseIPDB Score:  {details['ab_s']}%\n"
 
@@ -148,13 +151,13 @@ def build_context_block(ioc_type, vt_m, vt_t, details):
         text += f"● Categoría:        {details.get('Category', 'N/A')}\n"
     return text
 
-def build_internal_block(ioc, ioc_type, verd, vt_m, vt_t, vt_l, details, whois_text, ab_l):
+def build_internal_block(ioc, ioc_type, verd, vt_m, vt_t, vt_status_label, manual_vt_check, vt_l, details, whois_text, ab_l):
     text = "╔════════════════════════════════════════════════════════════╗\n"
     text += f"   ANALISIS INTERNO SOC - {verd.upper()}\n"
     text += "╚════════════════════════════════════════════════════════════╝\n\n"
     text += f"● IOC ANALIZADO: {ioc}\n"
     text += f"● TIPO:          {ioc_type}\n\n"
-    text += build_context_block(ioc_type, vt_m, vt_t, details)
+    text += build_context_block(ioc_type, vt_m, vt_t, vt_status_label, manual_vt_check, details)
     if whois_text:
         text += f"\n WHOIS / REGISTRO\n{whois_text}\n"
     text += f"\n ENLACES\n- VirusTotal: {vt_l}\n"
@@ -163,10 +166,10 @@ def build_internal_block(ioc, ioc_type, verd, vt_m, vt_t, vt_l, details, whois_t
     text += "\n" + "═" * 60 + "\n\n"
     return text
 
-def build_analysis_block(ioc, ioc_type, verd, vt_m, vt_t, vt_l, details, ab_l):
+def build_analysis_block(ioc, ioc_type, verd, vt_m, vt_t, vt_status_label, manual_vt_check, vt_l, details, ab_l):
     text = f" ANÁLISIS IOC - {ioc}\n"
     text += f"RESULTADO: {verd.upper()}\n\n"
-    text += build_context_block(ioc_type, vt_m, vt_t, details)
+    text += build_context_block(ioc_type, vt_m, vt_t, vt_status_label, manual_vt_check, details)
     text += f"\n ENLACES\n- VirusTotal: {vt_l}\n"
     if ab_l:
         text += f"- AbuseIP: {ab_l}\n"
@@ -219,6 +222,9 @@ if st.button("Iniciar Análisis", type="primary", use_container_width=True):
             endpoint_gui = "ip-address" if t == "IP" else ("file" if t == "Hash" else "url")
             vt_l = f"https://www.virustotal.com/gui/{endpoint_gui}/{vt_id}"
 
+            vt_status_label = "0/0"
+            manual_vt_check = False
+
             try:
                 v_res = requests.get(
                     f"https://www.virustotal.com/api/v3/{endpoint_api}/{vt_id}",
@@ -227,20 +233,28 @@ if st.button("Iniciar Análisis", type="primary", use_container_width=True):
                 )
             except Exception as e:
                 v_res = None
-                st.warning(f"Error de conexión con VirusTotal para {ioc}: {e}")
+                manual_vt_check = True
+                vt_status_label = "Error (Manual)"
+                st.warning(f"Error de conexión con VirusTotal para {ioc}: {e} — revisar manualmente.")
 
             if v_res is not None and v_res.status_code == 200:
                 v_attr = v_res.json().get("data", {}).get("attributes", {})
                 stats = v_attr.get("last_analysis_stats", {})
                 vt_m = stats.get("malicious", 0)
                 vt_t = sum(stats.values())
+                vt_status_label = f"{vt_m}/{vt_t}"
                 found_in_vt = True
             else:
                 v_attr = {}
                 vt_m, vt_t = 0, 0
                 found_in_vt = False
                 if v_res is not None:
-                    st.warning(f"VirusTotal devolvió HTTP {v_res.status_code} para {ioc}")
+                    manual_vt_check = True
+                    vt_status_label = f"{v_res.status_code} (Manual)"
+                    st.warning(
+                        f"VirusTotal devolvió HTTP {v_res.status_code} para {ioc}. "
+                        f"Abre el enlace 'Ver' en la tabla para revisarlo manualmente."
+                    )
 
             details, whois_info, ab_l = {}, "", None
 
@@ -275,7 +289,7 @@ if st.button("Iniciar Análisis", type="primary", use_container_width=True):
                     "País": pais,
                     "ISP": isp,
                     "Abuse": f"{ab_s}%",
-                    "VT": f"{vt_m}/{vt_t}",
+                    "VT": vt_status_label,
                     "VirusTotal": vt_l,
                     "AbuseIPDB": ab_l,
                 })
@@ -299,7 +313,7 @@ if st.button("Iniciar Análisis", type="primary", use_container_width=True):
                     "Hash": ioc,
                     "Nombre": filename,
                     "Firmado": firm,
-                    "VirusTotal": f"{vt_m}/{vt_t}",
+                    "VirusTotal": vt_status_label,
                     "VirusTotal_Link": vt_l,
                 })
 
@@ -337,10 +351,21 @@ if st.button("Iniciar Análisis", type="primary", use_container_width=True):
 
             # --- GENERACIÓN DE REPORTES CON OFUSCACIÓN ---
             ioc_display = defang_ioc(ioc, t)
+            vt_summary = f"{vt_status_label} - Revisar manualmente ({vt_l})" if manual_vt_check else vt_l
 
-            summary_list.append({"ioc": ioc_display, "tipo": t, "verd": verd, "vt_l": vt_l, "ab_l": ab_l})
-            full_internal += build_internal_block(ioc_display, t, verd, vt_m, vt_t, vt_l, details, whois_info, ab_l)
-            full_analysis += build_analysis_block(ioc_display, t, verd, vt_m, vt_t, vt_l, details, ab_l)
+            summary_list.append({
+                "ioc": ioc_display,
+                "tipo": t,
+                "verd": verd,
+                "vt_summary": vt_summary,
+                "ab_l": ab_l,
+            })
+            full_internal += build_internal_block(
+                ioc_display, t, verd, vt_m, vt_t, vt_status_label, manual_vt_check, vt_l, details, whois_info, ab_l
+            )
+            full_analysis += build_analysis_block(
+                ioc_display, t, verd, vt_m, vt_t, vt_status_label, manual_vt_check, vt_l, details, ab_l
+            )
 
     resumen_final = build_executive_summary(summary_list)
     full_internal = resumen_final + full_internal
